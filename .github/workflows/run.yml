@@ -1,0 +1,37 @@
+name: run
+on:
+  workflow_dispatch:
+    inputs:
+      shards: { description: "JSON list of shard numbers", required: true, default: "[0]" }
+      total: { description: "number of shards", required: true, default: "1" }
+      items: { description: "item numbers or all", required: true, default: "all" }
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: windows-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PASS: ${{ secrets.PASS }}
+      SHARD: ${{ matrix.shard }}
+      TOTAL: ${{ inputs.total }}
+      ITEMS: ${{ inputs.items }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: mkdir work && openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in payload.enc | tar -xzf - -C work
+      - run: python work/run.py "$SHARD" "$TOTAL" "$ITEMS"
+      - if: always()
+        run: tar -czf - -C work/out . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -out result.enc
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ github.run_id }}-${{ matrix.shard }}
+          path: result.enc
+          retention-days: 7
