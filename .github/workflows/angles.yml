@@ -1,0 +1,84 @@
+name: angles
+# Two angle modes on the public train files: a = [0] only, h = [0, 180].
+on:
+  workflow_dispatch:
+    inputs:
+      shards: { description: "JSON list of shard numbers", required: true, default: "[0]" }
+      total: { description: "number of shards", required: true, default: "1" }
+      files: { description: "how many files (1 to 1000)", required: true, default: "2" }
+      secs: { description: "seconds per solve", required: true, default: "110" }
+run-name: angles ${{ inputs.files }} files, ${{ inputs.secs }} s
+permissions:
+  contents: read
+env:
+  SOURCE: LineLuLan/con-meo-xep-quan
+  COMMIT: f769261
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - &source
+        run: git clone -q "https://github.com/$SOURCE" src && git -C src checkout -q "$COMMIT"
+      - working-directory: src
+        env:
+          RUSTFLAGS: -C target-cpu=x86-64-v3
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          rustup toolchain install nightly-2026-12-16 --profile minimal --target x86_64-unknown-linux-musl
+          cargo +nightly-2026-12-16 build --release --locked --bin hpfn --features simd --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/hpfn ../hpfn
+      - uses: actions/upload-artifact@v7
+        with: { name: bin, path: hpfn, retention-days: 3 }
+  run:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(inputs.shards) }}
+    env:
+      PASS: ${{ secrets.PASS }}
+      SHARD_NO: ${{ matrix.shard }}
+      TOTAL: ${{ inputs.total }}
+      FILES: ${{ inputs.files }}
+      SECS: ${{ inputs.secs }}
+    steps:
+      - *source
+      - uses: actions/download-artifact@v8
+        with: { name: bin, path: src }
+      - run: for i in 1 2 3 4 5; do git clone -q --depth 1 https://github.com/miqua2308/ITHackathon train && break; rm -rf train; sleep $((i * 20)); done; test -d train/train
+      - working-directory: src
+        run: |
+          chmod +x hpfn
+          python3 - <<'PY'
+          import base64, gzip, json, os, random
+          from pathlib import Path
+          names = sorted(p.stem[4:] for p in Path("../train/train").glob("set_*.json"))
+          assert len(names) == 1000, len(names)
+          random.Random(900).shuffle(names)
+          mine = names[: int(os.environ["FILES"])][int(os.environ["SHARD_NO"]) :: int(os.environ["TOTAL"])]
+          secs, tasks = float(os.environ["SECS"]), []
+          Path("data").mkdir(exist_ok=True)
+          for n in mine:
+              for mode, angles in (("a", [0]), ("h", [0, 180])):
+                  d = json.loads(Path(f"../train/train/set_{n}.json").read_text())
+                  for p in d["pieces"]:
+                      if "vertices" in p:
+                          p["angles"] = angles
+                  Path(f"data/set_{n}{mode}.json").write_text(json.dumps(d))
+                  tasks.append(f"{n}_{mode}|{n}{mode}||4|solve {{in}} -o {{out}} --threads 4 --time {secs:g} && validate {{in}} {{out}} --mode strict")
+          text = base64.b64encode(gzip.compress("\n".join(tasks).encode())).decode()
+          Path("tasks.txt").write_text(text)
+          PY
+          TASKS="$(cat tasks.txt)" SHARD=0 SHARDS=1 python3 run.py
+      - if: always()
+        run: tar -czf - -C src/out . | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -out result.enc
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ github.run_id }}-${{ matrix.shard }}
+          path: result.enc
+          retention-days: 7
